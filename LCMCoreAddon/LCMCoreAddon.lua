@@ -2357,7 +2357,11 @@ local function GesteLCM(texte)
   local mot, reste = texte:match("^(%S+)%s*(.-)%s*$")
   local geste, arg = (mot or ""):lower(), ((reste or ""):match("^(%S*)") or ""):lower()
   if geste == "portrait" or geste == "menu" or geste == "liberer" then NoterPortrait("ordre : " .. geste .. " " .. arg) end
-  if geste == "info" then
+  if geste == "symbole" then
+    -- Panel MJ > Combat : le symbole de la fiche du PNJ, sur la cible.
+    if LCMCapteurSymbole then LCMCapteurSymbole(tonumber(arg) or 0) end
+    return
+  elseif geste == "info" then
     -- Le message local d'un lieu (LCM.Info dans l'addon) : dans le chat du joueur seul.
     DEFAULT_CHAT_FRAME:AddMessage("|cffc8a45e[ Contes ]|r - |cffe8dcc0" .. (reste or "") .. "|r")
     return
@@ -2604,6 +2608,265 @@ SlashCmdList.LCMX = function(msg)
   if (c == "PARTY" and not IsInGroup()) or (c == "RAID" and not IsInRaid()) then c = "SAY" end
   Envoyer(texte, c)
 end
+
+-- ===== Symboles LCM (29 novembre 2026) ====================================
+-- Clic droit sur un PNJ ou un joueur (cible, focus, soi, groupe, raid) > « LCM - Symbole » : un symbole de la banque
+-- flotte au-dessus de lui, accroche a sa barre de nom (il faut donc les
+-- barres de nom des PNJ). Le PNJ est retenu par son GUID, le meme pour tous
+-- les clients : le symbole est diffuse au groupe ou au raid, et le
+-- LCMCoreAddon des autres joueurs l'affiche au-dessus du meme PNJ.
+-- Banque simple pour l'instant : des chiffres romains. Une entree pourra
+-- recevoir une image (champ `image`, chemin d'une texture de l'addon).
+-- Dans une fonction a part, pas un simple do : le fichier compte deja pres
+-- de 190 locales au niveau principal, et Lua en refuse plus de 200 (tout
+-- l'addon ne se chargeait plus).
+;(function()
+  local PREFIXE = "LCMSymb"
+  local DUREE = 12 * 3600            -- un symbole s'oublie au bout de 12 h
+  local BANQUE = {}
+  for i, t in ipairs({ "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X",
+      "XI", "XII", "XIII", "XIV", "XV", "XVI", "XVII", "XVIII", "XIX", "XX" }) do
+    BANQUE[i] = { texte = t, image = "Interface\\AddOns\\LCMCoreAddon\\Symboles\\" .. t .. ".tga" }
+  end
+
+  local cadres = {}                  -- barre de nom -> cadre du symbole
+  local uniteMenu = "target"
+
+  local function Marques()
+    if not db then return nil end
+    db.symboles = db.symboles or {}
+    return db.symboles
+  end
+  local function Moi() return UnitName("player") end
+
+  local function Cadre(plaque)
+    local f = cadres[plaque]
+    if f then return f end
+    f = CreateFrame("Frame", nil, plaque)
+    f:SetSize(48, 48)
+    f:SetPoint("BOTTOM", plaque, "TOP", 0, 6)
+    if f.SetIgnoreParentAlpha then f:SetIgnoreParentAlpha(true) end
+    f.image = f:CreateTexture(nil, "ARTWORK")
+    f.image:SetAllPoints()
+    f.texte = f:CreateFontString(nil, "OVERLAY")
+    f.texte:SetFont("Fonts\\MORPHEUS.TTF", 30, "THICKOUTLINE")
+    f.texte:SetPoint("CENTER")
+    f.texte:SetTextColor(1, 0.82, 0.25)
+    f.texte:SetShadowOffset(2, -2)
+    cadres[plaque] = f
+    return f
+  end
+
+  -- Une barre qui n'existe que parce qu'on force l'affichage (voir Forcer) :
+  -- on n'en montre que le symbole. Le nom, le sous-titre et le reste (le
+  -- cadre de Kui, ou celui de Blizzard) deviennent transparents ; le symbole,
+  -- frere de ce cadre, n'est pas touche. La cible, et ce que le joueur
+  -- voyait deja avec ses propres reglages, restent normaux.
+  local function DoitMasquer(unite)
+    local avant = db and db.cvarsAvant
+    if not avant or UnitIsUnit(unite, "target") then return false end
+    local tous = avant.nameplateShowAll == "1"
+    if UnitCanAttack("player", unite) then return not tous and not UnitAffectingCombat(unite) end
+    if UnitIsPlayer(unite) then return not (tous and avant.nameplateShowFriends == "1") end
+    return not (tous and avant.nameplateShowFriendlyNPCs == "1")
+  end
+  local masques, surveilles, enPose = {}, {}, false
+  local function Masquer(f, oui)
+    if not f then return end
+    if oui and not surveilles[f] then
+      -- Kui refait l'alpha de ses barres (fondus) : on le reprend aussitot.
+      surveilles[f] = true
+      hooksecurefunc(f, "SetAlpha", function(self)
+        if masques[self] and not enPose then enPose = true; self:SetAlpha(0); enPose = false end
+      end)
+    end
+    if (masques[f] or false) == oui then return end
+    masques[f] = oui or nil
+    enPose = true; f:SetAlpha(oui and 0 or 1); enPose = false
+  end
+  local function Visuel(plaque)
+    if plaque.kui then return plaque.kui end
+    local u = plaque.UnitFrame
+    if u and not (u.IsForbidden and u:IsForbidden()) then return u end
+  end
+
+  local function PeindreUnite(unite)
+    if not (C_NamePlate and unite) then return end
+    local plaque = C_NamePlate.GetNamePlateForUnit(unite, issecure())
+    if not plaque or (plaque.IsForbidden and plaque:IsForbidden()) then return end
+    Masquer(Visuel(plaque), DoitMasquer(unite))
+    local m, guid = Marques(), UnitGUID(unite)
+    local s = m and guid and m[guid] and BANQUE[m[guid].i]
+    if not s then
+      if cadres[plaque] then cadres[plaque]:Hide() end
+      return
+    end
+    local f = Cadre(plaque)
+    if s.image then
+      f.image:SetTexture(s.image); f.image:Show(); f.texte:Hide()
+    else
+      f.texte:SetText(s.texte); f.texte:Show(); f.image:Hide()
+    end
+    f:Show()
+  end
+
+  local function PeindreTout()
+    if not C_NamePlate then return end
+    for _, plaque in ipairs(C_NamePlate.GetNamePlates(issecure())) do
+      if plaque.namePlateUnitToken then PeindreUnite(plaque.namePlateUnitToken) end
+    end
+  end
+
+  local function Canal()
+    if IsInRaid() then return "RAID" elseif IsInGroup() then return "PARTY" end
+  end
+  local function Diffuser(message)
+    local c = Canal()
+    if c and C_ChatInfo then C_ChatInfo.SendAddonMessage(PREFIXE, message, c) end
+  end
+
+  -- Un PNJ amical (ou un joueur) n'a de barre de nom que si le joueur les a
+  -- activees ; sans elle, le symbole n'a rien ou s'accrocher. Tant qu'un
+  -- symbole existe, on les force ; sans symbole, on rend les reglages du
+  -- joueur (retenus dans LCMCapteurDB.cvarsAvant, donc meme apres un /reload).
+  -- Ces reglages sont interdits en combat : on attend sa fin.
+  -- nameplateShowAll : sans lui, WoW ne montre de barre qu'a la cible et aux
+  -- unites en combat, meme avec les deux autres (vu en jeu le 29 novembre).
+  local CVARS = { "nameplateShowAll", "nameplateShowFriendlyNPCs", "nameplateShowFriends" }
+  local enAttente = false
+  local function LireCVar(c)
+    local ok, v = pcall(C_CVar and C_CVar.GetCVar or GetCVar, c)
+    return ok and v or nil
+  end
+  local function EcrireCVar(c, v)
+    pcall(C_CVar and C_CVar.SetCVar or SetCVar, c, v)
+  end
+  local function Forcer()
+    local m = Marques()
+    if not m then return end
+    if InCombatLockdown() then enAttente = true; return end
+    enAttente = false
+    if next(m) ~= nil then
+      db.cvarsAvant = db.cvarsAvant or {}
+      for _, c in ipairs(CVARS) do
+        if db.cvarsAvant[c] == nil then db.cvarsAvant[c] = LireCVar(c) or "0" end
+      end
+      for _, c in ipairs(CVARS) do if LireCVar(c) ~= "1" then EcrireCVar(c, "1") end end
+    elseif db.cvarsAvant then
+      for c, v in pairs(db.cvarsAvant) do EcrireCVar(c, v) end
+      db.cvarsAvant = nil
+    end
+  end
+
+  local function Poser(guid, i, auteur)
+    local m = Marques()
+    if not (m and guid and guid ~= "") then return end
+    if i and BANQUE[i] then m[guid] = { i = i, t = time(), a = auteur } else m[guid] = nil end
+    Forcer()
+    PeindreTout()
+  end
+
+  local function Choisir(i)
+    local guid = UnitExists(uniteMenu) and UnitGUID(uniteMenu)
+    if not guid then Msg("aucune cible pour le symbole."); return end
+    Poser(guid, i, Moi())
+    Diffuser(("S %s %d"):format(guid, i or 0))
+  end
+  -- L'overlay (Panel MJ > Combat) : geste « symbole <n> » sur la cible du MJ,
+  -- 0 pour l'enlever. Global, car GesteLCM est defini plus haut.
+  LCMCapteurSymbole = function(i)
+    uniteMenu = "target"
+    Choisir(i and i > 0 and i or nil)
+  end
+
+  local SOUS_MENU = {}
+  for i, s in ipairs(BANQUE) do
+    SOUS_MENU[#SOUS_MENU + 1] = {
+      text = "|T" .. s.image .. ":20:20|t " .. s.texte,
+      func = function() Choisir(i) end,
+      checked = function()
+        local m, guid = Marques(), UnitGUID(uniteMenu)
+        return m and guid and m[guid] and m[guid].i == i or false
+      end,
+    }
+  end
+  SOUS_MENU[#SOUS_MENU + 1] = { text = "Aucun", notCheckable = true, func = function() Choisir(nil) end }
+  local TITRE = { text = "LCM", isTitle = true, isUninteractable = true, notCheckable = true }
+  local BOUTON = { text = "LCM - Symbole", hasArrow = true, notCheckable = true, menuList = SOUS_MENU }
+  local MENUS = { TARGET = true, FOCUS = true, SELF = true, PARTY = true, PLAYER = true, RAID_PLAYER = true, RAID = true }
+
+  if hooksecurefunc and UnitPopup_ShowMenu then
+    hooksecurefunc("UnitPopup_ShowMenu", function(menu, genre, unite)
+      if not menu or (menu.IsForbidden and menu:IsForbidden()) then return end
+      if UIDROPDOWNMENU_MENU_LEVEL == 1 then
+        -- PNJ et joueurs : la cible, le focus, soi-meme, le groupe, le raid.
+        if not MENUS[genre] then return end
+        unite = unite or (genre == "FOCUS" and "focus" or genre == "SELF" and "player" or "target")
+        if not (UnitExists(unite) and UnitGUID(unite)) then return end
+        uniteMenu = unite
+        UIDropDownMenu_AddSeparator(1)
+        UIDropDownMenu_AddButton(TITRE, 1)
+        UIDropDownMenu_AddButton(BOUTON, 1)
+      elseif menu.menuList == SOUS_MENU then
+        -- EpsilonLib (charge avant nous) dessine deja tout sous-menu porte
+        -- par menuList : on ne le complete que s'il est encore vide, sinon
+        -- la liste sortait en double (29 novembre).
+        local liste = _G["DropDownList" .. UIDROPDOWNMENU_MENU_LEVEL]
+        if liste and (liste.numButtons or 0) > 0 then return end
+        for _, b in ipairs(SOUS_MENU) do UIDropDownMenu_AddButton(b, UIDROPDOWNMENU_MENU_LEVEL) end
+      end
+    end)
+  end
+
+  local symboles = CreateFrame("Frame")
+  if C_ChatInfo then C_ChatInfo.RegisterAddonMessagePrefix(PREFIXE) end
+  symboles:RegisterEvent("NAME_PLATE_UNIT_ADDED")
+  symboles:RegisterEvent("NAME_PLATE_UNIT_REMOVED")
+  symboles:RegisterEvent("CHAT_MSG_ADDON")
+  symboles:RegisterEvent("GROUP_ROSTER_UPDATE")
+  symboles:RegisterEvent("PLAYER_ENTERING_WORLD")
+  symboles:RegisterEvent("PLAYER_REGEN_ENABLED")
+  symboles:RegisterEvent("PLAYER_TARGET_CHANGED")
+  local demande = 0
+  symboles:SetScript("OnEvent", function(_, event, a1, a2, _, a4)
+    if event == "PLAYER_TARGET_CHANGED" then
+      -- La cible retrouve son nom ; l'ancienne cible le reperd.
+      PeindreTout()
+    elseif event == "PLAYER_REGEN_ENABLED" then
+      if enAttente then Forcer() end
+      PeindreTout()
+    elseif event == "NAME_PLATE_UNIT_ADDED" then
+      PeindreUnite(a1)
+    elseif event == "NAME_PLATE_UNIT_REMOVED" then
+      local plaque = C_NamePlate.GetNamePlateForUnit(a1, issecure())
+      if plaque and cadres[plaque] then cadres[plaque]:Hide() end
+    elseif event == "CHAT_MSG_ADDON" then
+      if a1 ~= PREFIXE then return end
+      local auteur = Ambiguate(a4 or "", "none")
+      if auteur == Moi() then return end
+      local guid, i = (a2 or ""):match("^S (%S+) (%d+)$")
+      if guid then Poser(guid, tonumber(i), auteur); return end
+      -- Un joueur qui arrive demande les symboles : chacun renvoie les siens.
+      if a2 == "Q" then
+        local m = Marques()
+        for g, v in pairs(m or {}) do
+          if v.a == Moi() then Diffuser(("S %s %d"):format(g, v.i)) end
+        end
+      end
+    else
+      -- Arrivee dans le monde ou changement de groupe : on oublie les vieux
+      -- symboles et on demande ceux du groupe (au plus une fois par 10 s).
+      local m = Marques()
+      if m then
+        local maintenant = time()
+        for g, v in pairs(m) do if maintenant - (v.t or 0) > DUREE then m[g] = nil end end
+      end
+      if GetTime() - demande > 10 then demande = GetTime(); Diffuser("Q") end
+      Forcer()
+      PeindreTout()
+    end
+  end)
+end)()
 
 -- ===== Démarrage ==========================================================
 local ev = CreateFrame("Frame")
