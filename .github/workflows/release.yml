@@ -48,7 +48,7 @@ jobs:
       - name: Fabriquer le zip
         run: |
           ZIP="LesContesMalveillants-${VERSION}.zip"
-          git archive --format=zip -o "$ZIP" "$GITHUB_REF_NAME" "Les Contes Malveillants v3.0.exe" LCMCoreAddon
+          git archive --format=zip -o "$ZIP" "$GITHUB_REF_NAME" "Les Contes Malveillants v3.0.exe" LCMCoreAddon types_armes_actions.sql
           unzip -l "$ZIP" | tail -n 1
           echo "ZIP=$ZIP" >> "$GITHUB_ENV"
 

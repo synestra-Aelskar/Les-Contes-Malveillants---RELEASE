@@ -2663,7 +2663,7 @@ end
   -- frere de ce cadre, n'est pas touche. La cible, et ce que le joueur
   -- voyait deja avec ses propres reglages, restent normaux.
   local function DoitMasquer(unite)
-    local avant = db and db.cvarsAvant
+    local avant = db and db.cvarsForces and db.cvarsAvant
     if not avant or UnitIsUnit(unite, "target") then return false end
     local tous = avant.nameplateShowAll == "1"
     if UnitCanAttack("player", unite) then return not tous and not UnitAffectingCombat(unite) end
@@ -2741,21 +2741,40 @@ end
   local function EcrireCVar(c, v)
     pcall(C_CVar and C_CVar.SetCVar or SetCVar, c, v)
   end
+  -- 30 novembre 2026 : les noms revenaient forces sans aucun symbole. WoW
+  -- enregistre ces reglages par personnage a la deconnexion ; forces a ce
+  -- moment-la, ils revenaient a la connexion suivante, APRES que l'addon eut
+  -- rendu ceux du joueur et oublie de les avoir forces. Desormais :
+  --  * cvarsAvant (les reglages du joueur) est garde, jamais efface ;
+  --  * cvarsForces dit si l'addon les a forces ;
+  --  * a la deconnexion, les reglages du joueur sont rendus (WoW enregistre
+  --    donc les siens), cvarsForces reste vrai et la connexion suivante
+  --    reforce s'il reste des symboles, ou rend encore les reglages sinon.
+  local function Rendre()
+    for c, v in pairs(db.cvarsAvant or {}) do if LireCVar(c) ~= v then EcrireCVar(c, v) end end
+  end
   local function Forcer()
     local m = Marques()
     if not m then return end
     if InCombatLockdown() then enAttente = true; return end
     enAttente = false
     if next(m) ~= nil then
-      db.cvarsAvant = db.cvarsAvant or {}
-      for _, c in ipairs(CVARS) do
-        if db.cvarsAvant[c] == nil then db.cvarsAvant[c] = LireCVar(c) or "0" end
+      -- Les reglages du joueur ne se relisent que s'ils ne sont pas forces.
+      if not db.cvarsForces then
+        db.cvarsAvant = {}
+        for _, c in ipairs(CVARS) do db.cvarsAvant[c] = LireCVar(c) or "0" end
       end
+      db.cvarsForces = true
       for _, c in ipairs(CVARS) do if LireCVar(c) ~= "1" then EcrireCVar(c, "1") end end
-    elseif db.cvarsAvant then
-      for c, v in pairs(db.cvarsAvant) do EcrireCVar(c, v) end
-      db.cvarsAvant = nil
+    elseif db.cvarsForces then
+      Rendre()
+      db.cvarsForces = nil
     end
+  end
+  -- Avant la version du 30 novembre : cvarsAvant present = reglages forces.
+  local function Migrer()
+    if db and db.cvarsAvant and db.cvarsForces == nil and not db.cvarsMigres then db.cvarsForces = true end
+    if db then db.cvarsMigres = true end
   end
 
   local function Poser(guid, i, auteur)
@@ -2777,6 +2796,22 @@ end
   LCMCapteurSymbole = function(i)
     uniteMenu = "target"
     Choisir(i and i > 0 and i or nil)
+  end
+
+  -- /lcmnoms : rend l'affichage normal des noms (PNJ amicaux et « toujours
+  -- afficher » coupes) et oublie les symboles poses, pour reparer des
+  -- reglages restes forces par une version precedente (30 novembre 2026).
+  SLASH_LCMNOMS1 = "/lcmnoms"
+  SlashCmdList.LCMNOMS = function()
+    if InCombatLockdown() then Msg("impossible en combat."); return end
+    local m = Marques()
+    if m then wipe(m) end
+    db.cvarsAvant = { nameplateShowAll = "0", nameplateShowFriendlyNPCs = "0",
+      nameplateShowFriends = LireCVar("nameplateShowFriends") or "0" }
+    db.cvarsForces = true
+    Forcer()
+    PeindreTout()
+    Msg("noms des PNJ rendus à l'affichage normal ; symboles retirés.")
   end
 
   local SOUS_MENU = {}
@@ -2827,9 +2862,19 @@ end
   symboles:RegisterEvent("PLAYER_ENTERING_WORLD")
   symboles:RegisterEvent("PLAYER_REGEN_ENABLED")
   symboles:RegisterEvent("PLAYER_TARGET_CHANGED")
+  symboles:RegisterEvent("PLAYER_LOGOUT")
+  symboles:RegisterEvent("VARIABLES_LOADED")
   local demande = 0
   symboles:SetScript("OnEvent", function(_, event, a1, a2, _, a4)
-    if event == "PLAYER_TARGET_CHANGED" then
+    if event == "PLAYER_LOGOUT" then
+      -- WoW enregistre les reglages du joueur, pas les forces (voir Forcer).
+      if db and db.cvarsForces then Rendre() end
+      return
+    elseif event == "VARIABLES_LOADED" then
+      -- Les reglages du personnage peuvent arriver apres l'entree en jeu.
+      Migrer(); Forcer(); PeindreTout()
+      return
+    elseif event == "PLAYER_TARGET_CHANGED" then
       -- La cible retrouve son nom ; l'ancienne cible le reperd.
       PeindreTout()
     elseif event == "PLAYER_REGEN_ENABLED" then
@@ -2862,6 +2907,7 @@ end
         for g, v in pairs(m) do if maintenant - (v.t or 0) > DUREE then m[g] = nil end end
       end
       if GetTime() - demande > 10 then demande = GetTime(); Diffuser("Q") end
+      Migrer()
       Forcer()
       PeindreTout()
     end
