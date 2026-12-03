@@ -449,7 +449,10 @@ local function Encoder()
   -- Les raccourcis clavier (12 novembre 2026) : 2 bits d'appuis sur I, 2 sur
   -- Maj + C, et 128 : les touches sont prises. Un lecteur plus ancien
   -- s'arrete au nom survole.
-  u8(appelInventaire + 4 * appelPersonnage + (touchesLiees and 128 or 0))
+  -- 16, 32, 64 (3 decembre 2026) : le numero (1 a 7) du dernier ordre de garde
+  -- des auras recu, 0 si l'addon ne garde rien. L'overlay renvoie son ordre
+  -- tant qu'il n'y lit pas le bon numero.
+  u8(appelInventaire + 4 * appelPersonnage + 16 * (auras.garde or 0) + (touchesLiees and 128 or 0))
   Peindre()
 end
 pont:SetScript("OnUpdate", Encoder)
@@ -2361,6 +2364,10 @@ local function GesteLCM(texte)
     -- Panel MJ > Combat : le symbole de la fiche du PNJ, sur la cible.
     if LCMCapteurSymbole then LCMCapteurSymbole(tonumber(arg) or 0) end
     return
+  elseif geste == "garde" then
+    -- Les auras du lieu ou se tient le joueur (voir « La garde des auras »).
+    if LCMCapteurGarde then LCMCapteurGarde(reste or "") end
+    return
   elseif geste == "info" then
     -- Le message local d'un lieu (LCM.Info dans l'addon) : dans le chat du joueur seul.
     DEFAULT_CHAT_FRAME:AddMessage("|cffc8a45e[ Contes ]|r - |cffe8dcc0" .. (reste or "") .. "|r")
@@ -2431,6 +2438,8 @@ local function GesteLCM(texte)
     Terrain("off")
     Trace("off")
     cadreGobs:Hide()
+    -- Plus personne ne dira que le joueur est sorti du lieu : on ne garde plus.
+    if LCMCapteurGarde then LCMCapteurGarde("fin") end
     return
   end
   if geste == "cible" then
@@ -2912,6 +2921,120 @@ end
       PeindreTout()
     end
   end)
+end)()
+
+-- ===== La garde des auras (3 decembre 2026) ===============================
+-- Le MJ : « Tant que je ne te dis pas le contraire, tu lui reappliques l'aura
+-- s'il la perd. Des que je te dis qu'il est sorti, tu arretes. »
+-- L'overlay sait OU est le joueur, l'addon voit ses VRAIES auras : l'overlay
+-- donne la liste du lieu, l'addon la tient seul, sans touche ni chat.
+--   garde <numero 1-7> <id>[+],<id>…   la liste entiere, remplace l'ancienne
+--   garde <numero 1-7> -               dehors : plus rien a garder
+--   garde fin                          on arrete, sans rien retirer
+-- Une aura qui quitte la liste est retiree ; suivie de « + », elle reste.
+-- Ce qui a ete pose est retenu par personnage (db.gardePosees) : une sortie
+-- pendant une deconnexion retire bien l'aura au retour.
+-- Dans une fonction a part, comme les symboles (200 locales au plus).
+;(function()
+  local liste                        -- [id] = "retirer" | "laisser" ; nil : pas de garde
+  local suivi = {}                   -- [id] = { envoi, essais, vu }
+
+  local function Posees()
+    local cle = ClePersoWow()
+    db.gardePosees = db.gardePosees or {}
+    db.gardePosees[cle] = db.gardePosees[cle] or {}
+    return db.gardePosees[cle]
+  end
+
+  local function Porte(id)
+    local lire = (C_UnitAuras and C_UnitAuras.GetPlayerAuraBySpellID) or GetPlayerAuraBySpellID
+    if lire then return lire(id) ~= nil end
+    for _, filtre in ipairs({ "HELPFUL", "HARMFUL" }) do
+      for i = 1, 255 do
+        local nom, _, _, _, _, _, _, _, _, sort = UnitAura("player", i, filtre)
+        if not nom then break end
+        if sort == id then return true end
+      end
+    end
+    return false
+  end
+
+  -- Par les commandes d'addon d'Epsilon : un /dire hors d'un appui de touche
+  -- est refuse par WoW, elles non. La reponse du serveur reste muette.
+  local function Commande(texte)
+    local lib = EpsilonLib and EpsilonLib.AddonCommands
+    if lib and lib.Send and pcall(lib.Send, "LCMCoreAddon", texte, nil, false) then return end
+    if C_ChatInfo then C_ChatInfo.SendAddonMessage("Command", "i0LCM" .. texte, "GUILD") end
+  end
+
+  -- Perdue apres avoir ete portee : reposee aussitot (2 s entre deux si elle
+  -- retombe sans cesse, deux auras qui s'excluent). Jamais vue apres l'envoi :
+  -- un essai par seconde, puis un toutes les 30 s (sort inconnu ou invisible).
+  local function Tenter(id, action, t)
+    local s = suivi[id]
+    if not s then s = { envoi = -100, essais = 0 }; suivi[id] = s end
+    local delai
+    if s.vu then delai = s.essais < 10 and 0.3 or 2 else delai = s.essais < 5 and 1 or 30 end
+    if t - s.envoi < delai then return end
+    s.envoi, s.essais, s.vu = t, s.essais + 1, nil
+    Commande(action .. " " .. id .. " self")
+  end
+
+  local function Veiller()
+    if not (db and liste) then return end
+    local t, posees = GetTime(), Posees()
+    for id, sort in pairs(liste) do
+      posees[id] = sort
+      if Porte(id) then
+        local s = suivi[id]
+        if s then
+          s.vu = true
+          if t - s.envoi > 5 then s.essais = 0 end
+        end
+      else
+        Tenter(id, "aura", t)
+      end
+    end
+    for id, sort in pairs(posees) do
+      if not liste[id] then
+        local s = suivi[id]
+        if sort == "laisser" or (s and t - s.envoi >= 1 and (s.essais >= 5 or not Porte(id))) then
+          posees[id], suivi[id] = nil, nil
+        else
+          Tenter(id, "unaura", t)
+        end
+      end
+    end
+  end
+
+  LCMCapteurGarde = function(reste)
+    if reste:match("^fin") then liste, auras.garde = nil, 0; return end
+    local numero, ids = reste:match("^([1-7])%s+(%S+)")
+    if not numero then return end
+    local avant = liste or {}
+    liste = {}
+    for id, plus in ids:gmatch("(%d+)(%+?)") do
+      liste[tonumber(id)] = plus == "+" and "laisser" or "retirer"
+    end
+    -- Une aura qui entre ou sort de la liste repart de zero.
+    for id in pairs(suivi) do
+      if (liste[id] == nil) ~= (avant[id] == nil) then suivi[id] = nil end
+    end
+    auras.garde = tonumber(numero)
+    Veiller()
+  end
+
+  local veilleur = CreateFrame("Frame")
+  veilleur:RegisterUnitEvent("UNIT_AURA", "player")
+  veilleur:RegisterEvent("PLAYER_ALIVE")
+  veilleur:RegisterEvent("PLAYER_UNGHOST")
+  veilleur:RegisterEvent("PLAYER_ENTERING_WORLD")
+  veilleur:SetScript("OnEvent", function(_, event)
+    -- Releve ou arrive : les essais manques d'avant ne comptent plus.
+    if event ~= "UNIT_AURA" then suivi = {} end
+    Veiller()
+  end)
+  C_Timer.NewTicker(0.5, Veiller)
 end)()
 
 -- ===== Démarrage ==========================================================
