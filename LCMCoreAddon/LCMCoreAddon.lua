@@ -2961,10 +2961,35 @@ end)()
 
   -- Par les commandes d'addon d'Epsilon : un /dire hors d'un appui de touche
   -- est refuse par WoW, elles non. La reponse du serveur reste muette.
+  -- Un refus du serveur (permission, phase, sort inconnu) s'affiche dans le
+  -- chat, une fois par aura : avant le 6 decembre 2026 il etait avale et la
+  -- garde echouait sans rien dire. `/lcmc garde` montre le reste.
+  local journal, refusDits = {}, {}
+  local function Noter(ligne)
+    journal[#journal + 1] = date("%H:%M:%S") .. " " .. ligne
+    if #journal > 12 then table.remove(journal, 1) end
+  end
   local function Commande(texte)
     local lib = EpsilonLib and EpsilonLib.AddonCommands
-    if lib and lib.Send and pcall(lib.Send, "LCMCoreAddon", texte, nil, false) then return end
+    Noter(texte)
+    local function Retour(succes, messages)
+      local recu = type(messages) == "table" and table.concat(messages, " / ") or tostring(messages or "")
+      Noter((succes and "  ok " or "  REFUS ") .. recu)
+      if not succes and not refusDits[texte] then
+        refusDits[texte] = true
+        Msg("aura du lieu refusée par le serveur (" .. texte .. ") : " .. (recu ~= "" and recu or "sans réponse"))
+      end
+    end
+    if lib and lib.Send and pcall(lib.Send, "LCMCoreAddon", texte, Retour, false) then return end
+    Noter("  EpsilonLib absent : envoi brut")
     if C_ChatInfo then C_ChatInfo.SendAddonMessage("Command", "i0LCM" .. texte, "GUILD") end
+  end
+
+  LCMCapteurGardeEtat = function()
+    local ids = {}
+    for id, sort in pairs(liste or {}) do ids[#ids + 1] = id .. (sort == "laisser" and "+" or "") .. (Porte(id) and " (portée)" or " (absente)") end
+    Msg("garde n°" .. tostring(auras.garde or 0) .. " : " .. (liste and (#ids > 0 and table.concat(ids, ", ") or "dehors") or "aucune"))
+    for _, ligne in ipairs(journal) do Msg(ligne) end
   end
 
   -- Perdue apres avoir ete portee : reposee aussitot (2 s entre deux si elle
@@ -3106,7 +3131,10 @@ SlashCmdList.LCMCAPTEUR = function(arg)
   elseif cmd == "pos" then
     local x, y, z, carte, eps = Position()
     Msg(x and ("X %.2f Y %.2f Z %.2f carte %d (%s)"):format(x, y, z, carte, eps and "Epsilon" or "client") or "position indisponible.")
+  elseif cmd == "garde" then
+    -- Les auras du lieu gardees, et les dernieres commandes avec la reponse du serveur.
+    if LCMCapteurGardeEtat then LCMCapteurGardeEtat() end
   else
-    Msg("/lcmc on · off · taille 1-12 · pos")
+    Msg("/lcmc on · off · taille 1-12 · pos · garde")
   end
 end
